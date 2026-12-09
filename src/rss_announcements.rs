@@ -84,10 +84,6 @@ pub async fn handle_announcements(
             // otherwise, try decode the value and handle logic
             let feed = feed?;
 
-            // we track the newest post rather than when we last checked, as a post
-            // made while we are fetching can carry a timestamp before our check time
-            let newest_entry_time = feed.entries.iter().filter_map(|entry| entry.updated).max();
-
             let mut pool = pool.acquire().await.change_context(RssError::Database)?;
 
             let database_updated_time = sqlx::query!(
@@ -110,7 +106,11 @@ pub async fn handle_announcements(
                 // this is our first time running this announcement stream
                 // mark the newest post and go to the next announcement stream
                 // otherwise we will flood the output with announcements
-                let last_updated_time = newest_entry_time
+                let last_updated_time = feed
+                    .entries
+                    .iter()
+                    .filter_map(|entry| entry.updated)
+                    .max()
                     .unwrap_or_else(Utc::now)
                     .timestamp_millis();
 
@@ -136,10 +136,26 @@ pub async fn handle_announcements(
                 continue;
             };
 
+            // there are new events, get them all!
+            let mut new_entries: Vec<_> = feed
+                .entries
+                .into_iter()
+                .filter_map(|entry| {
+                    entry
+                        .updated
+                        .map(|date| {
+                            if date > database_updated_time {
+                                Some((entry, date))
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_default()
+                })
+                .collect();
+
             // if we have already processed the newest post
-            let Some(newest_entry_time) =
-                newest_entry_time.filter(|time| *time > database_updated_time)
-            else {
+            if new_entries.is_empty() {
                 log::debug!(
                     "No posts newer than the database updated time for {}, moving to next RSS feed",
                     feed.title
@@ -147,36 +163,10 @@ pub async fn handle_announcements(
                         .unwrap_or_else(|| url.to_owned())
                 );
                 continue;
-            };
+            }
 
-            // update last update time in database
-            let last_updated_time = newest_entry_time.timestamp_millis();
-            sqlx::query!(
-                r#"
-					UPDATE announcement_feed
-					SET last_updated_time = ?
-					WHERE id = ?
-					"#,
-                last_updated_time,
-                feed.id
-            )
-            .execute(&mut *pool)
-            .await
-            .change_context(RssError::Database)?;
-
-            // there are new events, get them all!
-            let new_entries = feed.entries.into_iter().filter_map(|entry| {
-                entry
-                    .updated
-                    .map(|date| {
-                        if date > database_updated_time {
-                            Some((entry, date))
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_default()
-            });
+            // post oldest first, so the stored time never passes a post that failed to send
+            new_entries.sort_by_key(|(_, date)| *date);
 
             for (entry, post_date) in new_entries {
                 log::info!(
@@ -260,6 +250,23 @@ pub async fn handle_announcements(
                     .change_context(RssError::Post)?
                     .await
                     .change_context(RssError::Post)?;
+
+                // update last update time in database
+                // we track the newest post rather than when we last checked, as a post
+                // made while we are fetching can carry a timestamp before our check time
+                let last_updated_time = post_date.timestamp_millis();
+                sqlx::query!(
+                    r#"
+					UPDATE announcement_feed
+					SET last_updated_time = ?
+					WHERE id = ?
+					"#,
+                    last_updated_time,
+                    feed.id
+                )
+                .execute(&mut *pool)
+                .await
+                .change_context(RssError::Database)?;
             }
         }
 
