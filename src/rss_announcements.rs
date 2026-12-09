@@ -3,7 +3,6 @@ use std::{sync::Arc, time::Duration};
 use chrono::{TimeZone, Utc};
 use error_stack::{Report, ResultExt};
 use feed_rs::model::Feed;
-use log::debug;
 use sqlx::SqlitePool;
 use twilight_http::Client;
 use twilight_model::{
@@ -85,17 +84,9 @@ pub async fn handle_announcements(
             // otherwise, try decode the value and handle logic
             let feed = feed?;
 
-            // check updated time against database
-            let updated_time = feed
-                .updated
-                .or_else(|| {
-                    // try read the first entry
-                    // and read the `updated` time from there
-					debug!("feed at url {url} did not have a direct `updated` time. using first entry `updated` time");
-                    return feed.entries.first().map(|e| e.published).flatten();
-                })
-                .ok_or(RssError::Read)
-                .attach("Failed to read `updated` field of returned RSS stream")?;
+            // we track the newest post rather than when we last checked, as a post
+            // made while we are fetching can carry a timestamp before our check time
+            let newest_entry_time = feed.entries.iter().filter_map(|entry| entry.updated).max();
 
             let mut pool = pool.acquire().await.change_context(RssError::Database)?;
 
@@ -115,11 +106,13 @@ pub async fn handle_announcements(
             })
             .transpose()?;
 
-            let current_time = Utc::now().timestamp_millis();
             let Some(database_updated_time) = database_updated_time else {
                 // this is our first time running this announcement stream
-                // mark the current time and go to the next announcement stream
+                // mark the newest post and go to the next announcement stream
                 // otherwise we will flood the output with announcements
+                let last_updated_time = newest_entry_time
+                    .unwrap_or_else(Utc::now)
+                    .timestamp_millis();
 
                 sqlx::query!(
                     r#"
@@ -127,7 +120,7 @@ pub async fn handle_announcements(
 				VALUES (?, ?)
 				"#,
                     feed.id,
-                    current_time
+                    last_updated_time
                 )
                 .execute(&mut *pool)
                 .await
@@ -143,30 +136,33 @@ pub async fn handle_announcements(
                 continue;
             };
 
+            // if we have already processed the newest post
+            let Some(newest_entry_time) =
+                newest_entry_time.filter(|time| *time > database_updated_time)
+            else {
+                log::debug!(
+                    "No posts newer than the database updated time for {}, moving to next RSS feed",
+                    feed.title
+                        .map(|title| title.content)
+                        .unwrap_or_else(|| url.to_owned())
+                );
+                continue;
+            };
+
             // update last update time in database
+            let last_updated_time = newest_entry_time.timestamp_millis();
             sqlx::query!(
                 r#"
 					UPDATE announcement_feed
 					SET last_updated_time = ?
 					WHERE id = ?
 					"#,
-                current_time,
+                last_updated_time,
                 feed.id
             )
             .execute(&mut *pool)
             .await
             .change_context(RssError::Database)?;
-
-            // if we have already processed the last event
-            if database_updated_time == updated_time {
-                log::debug!(
-                    "Database updated time was the same as RSS feed updated time for {}, moving to next RSS feed",
-                    feed.title
-                        .map(|title| title.content)
-                        .unwrap_or_else(|| url.to_owned())
-                );
-                continue;
-            }
 
             // there are new events, get them all!
             let new_entries = feed.entries.into_iter().filter_map(|entry| {
